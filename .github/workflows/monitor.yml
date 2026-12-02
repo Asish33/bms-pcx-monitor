@@ -1,0 +1,100 @@
+name: BMS PCX Monitor
+
+on:
+  schedule:
+    # GitHub's minimum schedule interval is 5 minutes (runs can start a few minutes late).
+    # Each run does exactly one check (LOOP_MINUTES=0).
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'run = monitor, test-notify = send a TEST WhatsApp, debug = dump page for tuning'
+        type: choice
+        default: run
+        options: [run, test-notify, debug]
+
+permissions:
+  contents: write   # needed to store state on the `monitor-state` branch
+
+# Never run two monitors at once (they would race on state and double-notify).
+concurrency:
+  group: bms-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MODE: ${{ github.event.inputs.mode || 'run' }}
+      # Non-secret settings: Settings > Secrets and variables > Actions > Variables
+      BMS_URLS: ${{ vars.BMS_URLS }}
+      BMS_URL_TEMPLATE: ${{ vars.BMS_URL_TEMPLATE }}
+      BMS_DATES: ${{ vars.BMS_DATES }}
+      MOVIE_NAME: ${{ vars.MOVIE_NAME }}
+      CINEMA_NAME: ${{ vars.CINEMA_NAME }}
+      FORMAT_REGEX: ${{ vars.FORMAT_REGEX }}
+      FORMAT_MAX_SHARED_PILLS: ${{ vars.FORMAT_MAX_SHARED_PILLS }}
+      NOTIFY_SEAT_CHANGES: ${{ vars.NOTIFY_SEAT_CHANGES }}
+      CHECK_INTERVAL_SECONDS: '300'
+      LOOP_MINUTES: '0'
+      # Secrets: Settings > Secrets and variables > Actions > Secrets
+      TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+      TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+      TWILIO_WHATSAPP_FROM: ${{ secrets.TWILIO_WHATSAPP_FROM }}
+      TWILIO_WHATSAPP_TO: ${{ secrets.TWILIO_WHATSAPP_TO }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci || npm install
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json') }}
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Restore state from monitor-state branch
+        run: |
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin monitor-state >/dev/null 2>&1; then
+            git fetch --depth=1 origin monitor-state
+            git show FETCH_HEAD:state.json > data/state.json || rm -f data/state.json
+            echo "Restored state: $(wc -c < data/state.json 2>/dev/null || echo 0) bytes"
+          else
+            echo "No previous state (first run)."
+          fi
+
+      - name: Run
+        run: node monitor.js "$MODE"
+
+      - name: Save state to monitor-state branch
+        if: always() && env.MODE == 'run'
+        run: |
+          [ -f data/state.json ] || { echo "no state to save"; exit 0; }
+          tmp="$(mktemp -d)"
+          cp data/state.json "$tmp/state.json"
+          cd "$tmp"
+          git init -q
+          git checkout -q -b monitor-state
+          git config user.name  "bms-monitor[bot]"
+          git config user.email "bms-monitor@users.noreply.github.com"
+          git add state.json
+          git commit -qm "state $(date -u +%FT%TZ)"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" monitor-state
+
+      - name: Upload debug files
+        if: always() && env.MODE == 'debug'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bms-debug
+          path: data/debug/
+          if-no-files-found: warn
